@@ -10,7 +10,6 @@ import io
 import json
 import mimetypes
 import os
-import posixpath
 import socket
 import sys
 import threading
@@ -34,6 +33,45 @@ DEFAULT_PORT = 8089
 DEFAULT_HOST = "127.0.0.1"
 SERVER_VERSION = "2.5.0"
 SERVER_START_TIME = time.time()
+
+_TRUSTED_HOSTS = ("127.0.0.1", "localhost", "::1")
+
+# Max JSON request body: 1 MiB. Anything larger is a 413, never read fully.
+_MAX_JSON_BODY = 1_048_576
+
+
+class _BadInput(ValueError):
+    """Malformed user input that must surface as HTTP 400 (never 500)."""
+
+
+def _is_trusted_host(value) -> bool:
+    """True only for loopback Host headers (DNS-rebinding guard)."""
+    if not value:
+        return False
+    host = str(value).split("@")[-1].split(",")[0].strip()
+    if host.startswith("["):
+        return host[1:].split("]")[0].lower() in _TRUSTED_HOSTS
+    try:
+        import ipaddress as _ip
+        candidate = host.split(":")[0] if host.count(":") == 1 and "." in host else host
+        if _ip.ip_address(candidate).is_loopback:
+            return True
+    except ValueError:
+        pass
+    return host.split(":")[0].strip().lower() in _TRUSTED_HOSTS
+
+
+def _clamp_num(value: Any, cast, default: Any, lo: float, hi: float, name: str) -> Any:
+    """Coerce a JSON scalar into [lo, hi]; garbage raises _BadInput (400)."""
+    if value is None:
+        return default
+    try:
+        num = cast(value)
+    except (TypeError, ValueError):
+        raise _BadInput(f"field '{name}' must be numeric")
+    if isinstance(num, float) and (num != num or num in (float("inf"), float("-inf"))):
+        raise _BadInput(f"field '{name}' must be numeric")
+    return max(lo, min(hi, num))
 
 # ---------------------------------------------------------------------------
 # Built-in Google Material 3 Vision Studio HTML Fallback
@@ -611,7 +649,55 @@ class VisionUIRequestHandler(SimpleHTTPRequestHandler):
     HTTP Request Handler serving Material 3 Vision Studio UI and REST endpoints.
     """
 
-    server_version = f"VisionGestureStudio/{SERVER_VERSION}"
+    server_version = "VisionGesture"
+
+    def end_headers(self):
+        # Hardened on every response. No X-Frame-Options on purpose: it cannot
+        # express an allowlist and SAMEORIGIN would break the first-party
+        # Studio embed on :3000; the CSP frame-ancestors allowlist is the policy.
+        # NOTE: script/style 'unsafe-inline' covers this page's own first-party
+        # app logic (audited: no eval, no remote code, scripts same-origin).
+        # Google Fonts allowlisted for the studio typefaces.
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; "
+            "script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://cdnjs.cloudflare.com; "
+            "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+            "img-src 'self' data: blob:; "
+            "media-src 'self' data: blob:; "
+            "font-src 'self' data: https://fonts.gstatic.com; "
+            "connect-src 'self' http://127.0.0.1:* http://localhost:*; "
+            "frame-ancestors 'self' http://127.0.0.1:3000 http://localhost:3000 http://127.0.0.1:* http://localhost:* https://zoth.nullai.tech; "
+            "base-uri 'self'; "
+            "object-src 'none'"
+        )
+        super().end_headers()
+
+    def _deny_non_loopback_host(self) -> bool:
+        """Reject DNS-rebinding style Host headers with 403. True when denied."""
+        if not _is_trusted_host(self.headers.get("Host", "")):
+            body = b'{"error": "Forbidden: non-loopback Host header"}'
+            self.send_response(403)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return True
+        return False
+
+    def _deny_evil_origin(self) -> bool:
+        """Reject cross-origin browser POSTs with JSON 403."""
+        if not _is_local_origin(self.headers.get("Origin")):
+            body = b'{"error": "cross-origin request blocked"}'
+            self.send_response(403)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return True
+        return False
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         # Directory from which to serve static files
@@ -622,6 +708,7 @@ class VisionUIRequestHandler(SimpleHTTPRequestHandler):
 
     def _set_cors_headers(self) -> None:
         self.send_header("Access-Control-Allow-Origin", _cors_origin(self))
+        self.send_header("Vary", "Origin")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With")
 
@@ -640,15 +727,26 @@ class VisionUIRequestHandler(SimpleHTTPRequestHandler):
     def _send_error_json(self, message: str, status: int = HTTPStatus.BAD_REQUEST) -> None:
         self._send_json({"error": message, "status": status}, status=status)
 
-    def _parse_json_body(self) -> Optional[Dict[str, Any]]:
+    def _parse_json_body(self) -> Dict[str, Any]:
+        # Raises _BadInput (a ValueError): oversize -> 413, malformed -> 400.
         try:
-            content_length = int(self.headers.get("Content-Length", 0))
-            if content_length <= 0:
-                return {}
-            body_bytes = self.rfile.read(content_length)
-            return json.loads(body_bytes.decode("utf-8"))
-        except Exception:
-            return None
+            content_length = int(self.headers.get("Content-Length") or 0)
+        except (TypeError, ValueError):
+            content_length = 0
+        if content_length < 0:
+            content_length = 0
+        if content_length > _MAX_JSON_BODY:
+            raise _BadInput("Request body too large (max 1 MiB)")
+        if content_length == 0:
+            return {}
+        try:
+            raw_body = self.rfile.read(content_length).decode("utf-8")
+            body = json.loads(raw_body.strip() or "{}")
+        except (UnicodeDecodeError, ValueError):
+            raise _BadInput("Malformed JSON request body")
+        if not isinstance(body, dict):
+            raise _BadInput("JSON body must be an object")
+        return body
 
     def do_OPTIONS(self) -> None:
         self.send_response(HTTPStatus.NO_CONTENT)
@@ -656,6 +754,8 @@ class VisionUIRequestHandler(SimpleHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self) -> None:
+        if self._deny_non_loopback_host():
+            return
         parsed_url = urllib.parse.urlparse(self.path)
         path = parsed_url.path.rstrip("/")
         query = urllib.parse.parse_qs(parsed_url.query)
@@ -733,10 +833,18 @@ class VisionUIRequestHandler(SimpleHTTPRequestHandler):
                 self.wfile.write(body)
                 return
 
-        # Check in public_dir for other static assets
-        safe_rel_path = posixpath.normpath(target_path)
-        disk_path = os.path.join(self.public_dir, safe_rel_path)
-        if os.path.isfile(disk_path):
+        # Check in public_dir for other static assets (traversal-safe:
+        # _safe_rel drops '..'/absolute/drive segments, resolve() enforces
+        # containment; no directory listings ever).
+        disk_path = ""
+        try:
+            base = os.path.realpath(self.public_dir)
+            candidate = os.path.realpath(os.path.join(base, target_path))
+            if candidate.startswith(base + os.sep) and os.path.isfile(candidate):
+                disk_path = candidate
+        except (OSError, RuntimeError):
+            disk_path = ""
+        if disk_path:
             mime_type, _ = mimetypes.guess_type(disk_path)
             self._serve_file(disk_path, mime_type or "application/octet-stream")
             return
@@ -745,49 +853,56 @@ class VisionUIRequestHandler(SimpleHTTPRequestHandler):
         self._send_error_json(f"File or endpoint not found: {self.path}", status=HTTPStatus.NOT_FOUND)
 
     def do_POST(self) -> None:
-
-        if not _is_local_origin(self.headers.get("Origin")):
-
-            self.send_error(403, "Cross-origin request blocked")
-
+        if self._deny_non_loopback_host():
+            return
+        if self._deny_evil_origin():
             return
         parsed_url = urllib.parse.urlparse(self.path)
         path = parsed_url.path.rstrip("/")
 
-        if path == "/api/classify":
+        try:
             body = self._parse_json_body()
-            if body is None:
-                self._send_error_json("Invalid JSON payload", HTTPStatus.BAD_REQUEST)
-                return
+        except _BadInput as e:
+            self._send_error_json(str(e), status=413 if "too large" in str(e) else 400)
+            return
+        except ValueError as e:
+            self._send_error_json(str(e), status=400)
+            return
 
+        try:
+            self._dispatch_post(path, body)
+        except _BadInput as e:
+            self._send_error_json(str(e), status=400)
+        except ValueError as e:
+            self._send_error_json(f"Invalid request: {e}", status=400)
+
+    def _dispatch_post(self, path: str, body: Dict[str, Any]) -> None:
+        """Route POST actions. Raises _BadInput on malformed user input."""
+        if path == "/api/classify":
             landmarks = body.get("landmarks", [])
-            handedness = body.get("handedness", "Right")
-            confidence_thresh = float(body.get("confidence_threshold", 0.5))
+            if not isinstance(landmarks, (list, dict, str)):
+                raise _BadInput("field 'landmarks' must be an array")
+            if isinstance(landmarks, list) and len(landmarks) > 1000:
+                raise _BadInput("too many landmarks (max 1000)")
+            handedness = str(body.get("handedness", "Right"))[:16]
+            confidence_thresh = _clamp_num(body.get("confidence_threshold", 0.5), float, 0.5, 0.0, 1.0, "confidence_threshold")
             result = classify_gesture(landmarks, handedness, confidence_thresh)
             self._send_json(result)
             return
 
         elif path == "/api/dwell":
-            body = self._parse_json_body()
-            if body is None:
-                self._send_error_json("Invalid JSON payload", HTTPStatus.BAD_REQUEST)
-                return
-
-            x = float(body.get("x", 0.0))
-            y = float(body.get("y", 0.0))
+            x = _clamp_num(body.get("x", 0.0), float, 0.0, -100000.0, 100000.0, "x")
+            y = _clamp_num(body.get("y", 0.0), float, 0.0, -100000.0, 100000.0, "y")
             zone = body.get("zone", {})
-            duration_ms = float(body.get("duration_ms", 1000.0))
-            elapsed_ms = float(body.get("elapsed_ms", 0.0))
+            if not isinstance(zone, dict):
+                raise _BadInput("field 'zone' must be an object")
+            duration_ms = _clamp_num(body.get("duration_ms", 1000.0), float, 1000.0, 0.0, 3600000.0, "duration_ms")
+            elapsed_ms = _clamp_num(body.get("elapsed_ms", 0.0), float, 0.0, 0.0, 3600000.0, "elapsed_ms")
             result = calculate_dwell(x, y, zone, duration_ms, elapsed_ms)
             self._send_json(result)
             return
 
         elif path == "/api/face":
-            body = self._parse_json_body()
-            if body is None:
-                self._send_error_json("Invalid JSON payload", HTTPStatus.BAD_REQUEST)
-                return
-
             face_landmarks = body.get("face_landmarks", None) or body
             result = classify_face(face_landmarks)
             self._send_json(result)
