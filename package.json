@@ -1,6 +1,6 @@
 {
   "name": "vision-gesture-control",
-  "version": "2.5.0",
+  "version": "2.6.0",
   "description": "Touchless Gesture Control, Computer Vision Telemetry & MCP Agent Interface",
   "main": "electron/main.cjs",
   "homepage": "https://vision-gesture-control.netlify.app",

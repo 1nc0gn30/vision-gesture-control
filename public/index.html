@@ -1919,7 +1919,7 @@
     <div class="header-left">
       <img src="/assets/icon.png" alt="Vision Studio Logo" class="brand-icon" style="width:32px;height:32px;border-radius:8px;object-fit:cover;box-shadow:0 0 10px rgba(0,229,255,0.4);margin-right:8px;">
       <h1 class="brand-title">Vision <span>Studio</span></h1>
-      <span class="version-pill">v2.5 SOVEREIGN</span>
+      <span class="version-pill">v2.6 SOVEREIGN</span>
     </div>
 
     <nav class="header-center" aria-label="Main Navigation">
@@ -1947,6 +1947,9 @@
         </button>
         <button class="nav-tab-btn" data-tab="tab-mcp" role="tab" aria-selected="false" id="tabBtn-mcp">
           <span>🤖</span> AI Agent & MCP
+        </button>
+        <button class="nav-tab-btn" id="copyViewLinkBtn" type="button" aria-label="Copy shareable view link" title="Copy shareable view link (?tab=)">
+          <span>⧉</span> Copy view link
         </button>
       </div>
     </nav>
@@ -3239,11 +3242,12 @@
         requestAnimationFrame(renderLoop);
       }
 
-      // Tab Navigation
+      // Tab Navigation (chipless buttons, e.g. the copy-link chip, are ignored)
       function initNavigation() {
         els.navTabs.forEach(btn => {
           btn.addEventListener('click', () => {
             const target = btn.dataset.tab;
+            if (!target) return;
             els.navTabs.forEach(b => {
               b.classList.remove('active');
               b.setAttribute('aria-selected', 'false');
@@ -7590,6 +7594,76 @@
 
       // Initialize on Load
       window.addEventListener('DOMContentLoaded', init);
+
+      // Shareable view links (?tab=). Prefill only — no camera, no audio,
+      // no auto-run; the operator reviews, then interacts.
+      function applyViewFromURL() {
+        if (window.__viewConsumed) return;
+        window.__viewConsumed = true;
+        let params;
+        try { params = new URLSearchParams(window.location.search || ''); } catch (e) { return; }
+        if (!params || Array.from(params.keys()).length === 0) return;
+        const tab = params.get('tab');
+        if (tab && /^[A-Za-z-]+$/.test(tab)) {
+          const btn = document.querySelector('.nav-tab-btn[data-tab="' + tab + '"]');
+          if (btn) {
+            document.querySelectorAll('.nav-tab-btn').forEach(function (b) { b.classList.remove('active'); b.setAttribute('aria-selected', 'false'); });
+            document.querySelectorAll('.tab-content').forEach(function (p) { p.classList.remove('active'); });
+            btn.classList.add('active');
+            btn.setAttribute('aria-selected', 'true');
+            const targetEl = document.getElementById(tab);
+            if (targetEl) targetEl.classList.add('active');
+            try { btn.click(); } catch (e) { /* manual switch above already applied */ }
+          }
+        }
+      }
+      function buildViewLink() {
+        const params = new URLSearchParams();
+        if (typeof state !== 'undefined' && state.activeTab) params.set('tab', String(state.activeTab).slice(0, 24));
+        return window.location.origin + window.location.pathname + '?' + params.toString();
+      }
+      function copyViewLink(btn) {
+        const link = buildViewLink();
+        const done = () => {
+          if (!btn) return;
+          const orig = btn.textContent;
+          btn.textContent = '✓ View link copied';
+          setTimeout(() => { btn.textContent = orig; }, 1600);
+        };
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(link).then(done).catch(() => fallbackCopyViewLink(link, done));
+        } else {
+          fallbackCopyViewLink(link, done);
+        }
+      }
+      function fallbackCopyViewLink(link, done) {
+        try {
+          const ta = document.createElement('textarea');
+          ta.value = link;
+          ta.setAttribute('readonly', '');
+          ta.style.position = 'absolute';
+          ta.style.left = '-9999px';
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand('copy');
+          document.body.removeChild(ta);
+        } catch (e) { /* clipboard unavailable; link still built */ }
+        if (done) done();
+      }
+      // Apply immediately (this script is parser-inserted after all tab markup,
+      // so no need to wait for DOMContentLoaded), then re-apply on DOMContentLoaded
+      // and window load as a belt-and-braces pass for slow subresources.
+      try { applyViewFromURL(); } catch (e) { /* deck initializes independently */ }
+      (function wireCopyButton() {
+        const cv = document.getElementById('copyViewLinkBtn');
+        if (cv && !cv.__wired) { cv.__wired = true; cv.addEventListener('click', function () { copyViewLink(cv); }); }
+      })();
+      document.addEventListener('DOMContentLoaded', function () {
+        try { applyViewFromURL(); } catch (e) { /* deck initializes independently */ }
+        const cv = document.getElementById('copyViewLinkBtn');
+        if (cv && !cv.__wired) { cv.__wired = true; cv.addEventListener('click', function () { copyViewLink(cv); }); }
+      });
+      window.addEventListener('load', function () { try { applyViewFromURL(); } catch (e) {} });
 
       // Expose to window for modular tool extensions
       window.VisionApp = {
