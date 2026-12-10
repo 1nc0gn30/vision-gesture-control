@@ -1,3 +1,5 @@
+  <img src="assets/hero-banner.svg" alt="Vision Gesture Control Banner" width="100%" />
+
 <div align="center">
 
 # Vision Gesture Control
