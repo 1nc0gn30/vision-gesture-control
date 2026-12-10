@@ -2,7 +2,7 @@
 
 # Vision Gesture Control
 
-Local 21-joint hand tracking, dwell navigation, and MCP server with zero runtime dependencies.
+Local 21-joint hand tracking, dwell navigation, and Model Context Protocol (MCP) server with zero runtime dependencies.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](LICENSE)
 [![Version](https://img.shields.io/badge/version-2.5.0-green?style=flat-square)](src/vision_gesture_control/__init__.py)
@@ -76,3 +76,11 @@ vision-gesture-control/
 ## License & Attribution
 
 MIT ([LICENSE](LICENSE)). Built by **Neal Frazier Tech** ([@1nc0gn30](https://github.com/1nc0gn30)) on the [NullAI Platform](https://nullai.tech). Repo: [1nc0gn30/vision-gesture-control](https://github.com/1nc0gn30/vision-gesture-control) · Studio: [zoth.nullai.tech](https://zoth.nullai.tech/tools/vision-gesture-control).
+
+## Quick Start
+
+Run `vision-gesture-control --help` or launch the local loopback server.
+
+- **Sub-15ms Latency** local 21-joint hand landmark tracking with 1€ filter smoothing.
+
+Licensed under the **MIT License**.
