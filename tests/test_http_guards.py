@@ -13,11 +13,11 @@ import unittest
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
-ROOT = Path('/home/zoth/NullAITech/vision-gesture-control')
+ROOT = Path(__file__).resolve().parent.parent
 
 from vision_gesture_control import ui_server as US
 
-GUARD_PORT = 18237
+GUARD_PORT = 0
 
 
 def _raw(method, target, host="127.0.0.1", origin=None, body=None):
@@ -69,7 +69,9 @@ class TestVisionHelpers(unittest.TestCase):
 class TestVisionLiveGuards(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.httpd = ThreadingHTTPServer(("127.0.0.1", GUARD_PORT), US.VisionUIRequestHandler)
+        global GUARD_PORT
+        cls.httpd = ThreadingHTTPServer(("127.0.0.1", 0), US.VisionUIRequestHandler)
+        GUARD_PORT = cls.httpd.server_address[1]
         cls.thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
         cls.thread.start()
 
